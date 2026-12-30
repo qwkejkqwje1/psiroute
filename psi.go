@@ -802,10 +802,8 @@ func (p *Psi) run(ctx context.Context) {
 				timeout = attemptTimeout(round)
 			}
 		}
-		if timeout > 0 && s.Transport == "warp" && !p.warpUp() {
-			timeout += 45 // WARP itself may still be connecting
-		}
-
+		// The built-in WARP startup allowance is added after preset tuning
+		// in configFor, including when only one strategy is selected.
 		p.set(func() {
 			p.attempt++
 			p.strategy = s
@@ -821,7 +819,7 @@ func (p *Psi) run(ctx context.Context) {
 		})
 		p.recordStrategyAttempt(netKey, s.ID)
 
-		if timeout > 0 {
+		if timeout > 0 && s.Transport != "warp" {
 			logf("info", "Psiphon [%s]: пробую «%s» (до %d с)", netKey, s.Title, timeout)
 		} else {
 			logf("info", "Psiphon [%s]: пробую «%s»", netKey, s.Title)
@@ -1051,9 +1049,9 @@ func (p *Psi) configFor(s strategyDef, timeout int) *psiphon.Config {
 	seedEmptyOrRSL := p.importedServerEntriesCount() == 0 || p.rslInProgress.Load()
 	switch s.Transport {
 	case "warp":
-		if builtinWarp && p.app != nil {
-			if addr := p.app.warp.Addr(); addr != "" {
-				warp = addr
+		if builtinWarp {
+			warp = p.app.warp.Addr()
+			if warp != "" {
 				p.app.warp.Want()
 			}
 		}
@@ -1085,6 +1083,11 @@ func (p *Psi) configFor(s strategyDef, timeout int) *psiphon.Config {
 		roundGuess = 1
 	}
 	applyTuning(cfg, preset, carrier, lastRep, roundGuess, seedEmptyOrRSL)
+	if s.Transport == "warp" && builtinWarp && !p.warpUp() {
+		// Don't mistake warm-up time for a later attempt round. In single-
+		// strategy mode the base timeout only becomes available after tuning.
+		*cfg.EstablishTunnelTimeoutSeconds += int(warpReadyTimeout / time.Second)
+	}
 	if cfg.UpstreamProxyURL != "" {
 		cfg.UpstreamProxyAllowAllServerEntrySources = ptr(true)
 		return cfg
@@ -1204,6 +1207,9 @@ func (p *Psi) attemptOnce(ctx context.Context, s strategyDef, timeout int) (conn
 	carrier := carrierNameForStrategy(s)
 	protos := protocolsForStrategy(s)
 	cfg := p.configFor(s, timeout)
+	if s.Transport == "warp" && cfg.UpstreamProxyURL == "" {
+		return false, errors.New("Psiphon: недоступен SOCKS5-прокси WARP")
+	}
 	if err := cfg.Commit(true); err != nil {
 		return false, err
 	}

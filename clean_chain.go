@@ -541,7 +541,7 @@ func (c *CleanChain) ensureExitIdentity(ctx context.Context) (*warpIdentity, err
 			DialContext: c.app.psi.Dial,
 		},
 	}
-	id, err := warpRegister([]*http.Client{cl})
+	id, err := warpRegister(ctx, []*http.Client{cl})
 	if err != nil {
 		return nil, fmt.Errorf("регистрация ключа ExitWarp: %w", err)
 	}

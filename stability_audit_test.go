@@ -246,7 +246,7 @@ func TestWarpApplyLicenseSuccess(t *testing.T) {
 			return http.DefaultTransport.RoundTrip(req2)
 		}),
 	}
-	if err := warpApplyLicense([]*http.Client{client}, id, "KEY-PLUS-123"); err != nil {
+	if err := warpApplyLicense(t.Context(), []*http.Client{client}, id, "KEY-PLUS-123"); err != nil {
 		t.Fatalf("warpApplyLicense failed: %v", err)
 	}
 	if id.Account != "plus" || id.License != "KEY-PLUS-123" {

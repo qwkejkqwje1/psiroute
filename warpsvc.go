@@ -32,9 +32,9 @@ type Warp struct {
 	state   string // idle | connecting | connected | error
 	text    string // what the UI shows
 	since   time.Time
-	ready   chan struct{} // closed when a tunnel comes up
-	stateCh chan struct{} // closed whenever state changes (including error)
-	errSeq  uint64        // incremented when state transitions to error
+	stateCh chan struct{} // closed on each state transition, under mu
+	restart chan struct{} // explicit request, separate from ordinary demand
+	stop    chan struct{} // closed once at shutdown
 
 	cur     atomic.Pointer[warpTunnel]
 	want    chan struct{}
@@ -54,7 +54,8 @@ func newWarp(a *App, dataDir string) *Warp {
 		app:     a,
 		dataDir: dataDir,
 		state:   "idle",
-		ready:   make(chan struct{}),
+		restart: make(chan struct{}, 1),
+		stop:    make(chan struct{}),
 		stateCh: make(chan struct{}),
 		want:    make(chan struct{}, 1),
 	}
@@ -82,7 +83,7 @@ func (w *Warp) cfgKey() string {
 	c := w.app.cfg
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return fmt.Sprint(c.Warp.Enabled, c.Warp.Engine, c.Warp.Mask, c.Warp.Endpoint, c.Warp.License)
+	return fmt.Sprintf("%t:%q:%q:%q:%q", c.Warp.Enabled, c.Warp.Engine, c.Warp.Mask, c.Warp.Endpoint, c.Warp.License)
 }
 
 func (w *Warp) licenseKey() string {
@@ -134,6 +135,9 @@ func (w *Warp) Addr() string {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.stopped() {
+		return ""
+	}
 	if w.ln == nil {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -155,44 +159,49 @@ func (w *Warp) Dial(ctx context.Context, network, addr string) (net.Conn, error)
 		return nil, errors.New("встроенный WARP выключен в настройках")
 	}
 	w.Want()
-	t, err := w.wait(ctx, 45*time.Second)
+	t, err := w.wait(ctx, warpReadyTimeout)
 	if err != nil {
 		return nil, err
 	}
 	return w.track(t.dial(ctx, network, addr))
 }
 
+const warpReadyTimeout = 45 * time.Second
+
 func (w *Warp) wait(ctx context.Context, d time.Duration) (*warpTunnel, error) {
-	w.mu.Lock()
-	startErrSeq := w.errSeq
-	w.mu.Unlock()
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	for {
-		if t := w.cur.Load(); t != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// Snapshot the tunnel and its notification together. Otherwise up()
+		// can replace the channel between the nil check and subscription.
+		w.mu.Lock()
+		t, changed, st, text := w.cur.Load(), w.stateCh, w.state, w.text
+		w.mu.Unlock()
+		if w.stopped() {
+			return nil, net.ErrClosed
+		}
+		if t != nil {
 			return t, nil
 		}
-		w.mu.Lock()
-		if w.ready == nil {
-			w.ready = make(chan struct{})
-		}
-		if w.stateCh == nil {
-			w.stateCh = make(chan struct{})
-		}
-		ready, stateCh, st, text, seq := w.ready, w.stateCh, w.state, w.text, w.errSeq
-		w.mu.Unlock()
-		if st == "error" && seq > startErrSeq && text != "" {
+		if st == "error" && text != "" {
 			return nil, errors.New("WARP: " + text)
 		}
 		select {
-		case <-ready:
-		case <-stateCh:
+		case <-changed:
+			w.mu.Lock()
+			idle := w.state == "idle"
+			w.mu.Unlock()
+			if idle && !w.builtin() {
+				return nil, errors.New("встроенный WARP выключен в настройках")
+			}
+		case <-w.stop:
+			return nil, net.ErrClosed
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-timer.C:
-			if st == "error" && text != "" {
-				return nil, errors.New("WARP: " + text)
-			}
 			return nil, errors.New("WARP ещё не подключился")
 		}
 	}
@@ -300,17 +309,17 @@ func (w *Warp) apiClients() []*http.Client {
 	return out
 }
 
-func (w *Warp) identity() (*warpIdentity, error) {
+func (w *Warp) identity(ctx context.Context) (*warpIdentity, error) {
 	w.mu.Lock()
 	id := w.id
 	w.mu.Unlock()
-	if id != nil {
-		return id, nil
+	var err error
+	if id == nil {
+		id, err = loadWarpIdentity(w.idPath())
 	}
-	id, err := loadWarpIdentity(w.idPath())
 	if err != nil {
 		w.setState("connecting", "регистрирую бесплатное устройство WARP…")
-		if id, err = warpRegister(w.apiClients()); err != nil {
+		if id, err = warpRegister(ctx, w.apiClients()); err != nil {
 			return nil, err
 		}
 		if err := saveWarpIdentity(w.idPath(), id); err != nil {
@@ -319,7 +328,7 @@ func (w *Warp) identity() (*warpIdentity, error) {
 		logf("info", "WARP: зарегистрировано бесплатное устройство")
 	}
 	if lic := w.licenseKey(); lic != "" && id.License != lic {
-		if lerr := warpApplyLicense(w.apiClients(), id, lic); lerr != nil {
+		if lerr := warpApplyLicense(ctx, w.apiClients(), id, lic); lerr != nil {
 			logf("warn", "WARP+: не удалось активировать лицензию: %v", lerr)
 		} else {
 			_ = saveWarpIdentity(w.idPath(), id)
@@ -345,13 +354,10 @@ func (w *Warp) remember(id *warpIdentity, t *warpTunnel) {
 // node abroad goes on (warpSearch).
 func (w *Warp) connectMask(ctx context.Context, id *warpIdentity, m warpMask, cands []string) (*warpTunnel, error) {
 	var fb *warpTunnel
-	var fbAt time.Time
-	for i := 0; i < len(cands) && ctx.Err() == nil; i += 3 {
-		if fb != nil && time.Since(fbAt) > warpSearch {
-			break
-		}
+	search := ctx
+	for i := 0; i < len(cands) && search.Err() == nil; i += 3 {
 		batch := cands[i:min(i+3, len(cands))]
-		bctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		bctx, cancel := context.WithTimeout(search, 6*time.Second)
 		ch := make(chan *warpTunnel, len(batch))
 		for _, ep := range batch {
 			safeGo("Warp.connectMask", func() {
@@ -391,11 +397,15 @@ func (w *Warp) connectMask(ctx context.Context, id *warpIdentity, m warpMask, ca
 			continue
 		}
 		if others > 0 || fb != nil {
-			win.settle(ctx)
+			win.settle(search)
 		}
-		tctx, tcancel := context.WithTimeout(ctx, 10*time.Second)
+		tctx, tcancel := context.WithTimeout(search, 5*time.Second)
 		tr, err := getTrace(tctx, win.dial)
 		tcancel()
+		if search.Err() != nil || (fb != nil && (err != nil || tr.Colo == "")) {
+			win.Close()
+			continue
+		}
 		if err == nil {
 			win.colo = tr.Colo
 		}
@@ -406,7 +416,11 @@ func (w *Warp) connectMask(ctx context.Context, id *warpIdentity, m warpMask, ca
 			return win, nil
 		}
 		if fb == nil {
-			fb, fbAt = win, time.Now()
+			fb = win
+			// Bound the entire optional search, not just the gap between batches.
+			var stopSearch context.CancelFunc
+			search, stopSearch = context.WithTimeout(ctx, warpSearch)
+			defer stopSearch() // only the first fallback reaches here
 			logf("info", "WARP: %s ведёт в %s — трафик этого узла фильтруется, ищу узел за границей…", win.ep, win.colo)
 			continue
 		}
@@ -418,7 +432,7 @@ func (w *Warp) connectMask(ctx context.Context, id *warpIdentity, m warpMask, ca
 			return nil, ctx.Err()
 		}
 		logf("warn", "WARP: узел за границей не найден, остаюсь на %s (%s) — Psiphon через него может блокироваться", fb.ep, fb.colo)
-		fb.settle(ctx)
+		// The caller verifies/repairs this session after all races finish.
 		return fb, nil
 	}
 	if ctx.Err() != nil {
@@ -586,7 +600,7 @@ drain:
 // Runs the Cloudflare Clean IP Auto-Scanner beforehand when no fixed endpoint
 // is configured so WARP connects within seconds even on restricted mobile ISPs.
 func (w *Warp) connectOnce(ctx context.Context) (*warpTunnel, error) {
-	id, err := w.identity()
+	id, err := w.identity(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -624,6 +638,7 @@ func (w *Warp) connectOnce(ctx context.Context) (*warpTunnel, error) {
 		w.setState("connecting", "гонка подключений WARP (QUIC / MASQUE / AWG)…")
 		rctx, rcancel := context.WithCancel(ctx)
 		ch := make(chan warpRaceRes, len(raceIDs))
+		var branches sync.WaitGroup
 		for _, mid := range raceIDs {
 			m, merr := makeWarpMask(mid)
 			if merr != nil {
@@ -634,7 +649,9 @@ func (w *Warp) connectOnce(ctx context.Context) (*warpTunnel, error) {
 			if len(cs) > 8 {
 				cs = cs[:8]
 			}
+			branches.Add(1)
 			safeGo("Warp.connectOnce.race", func() {
+				defer branches.Done()
 				sent := false
 				defer func() {
 					if !sent {
@@ -647,9 +664,16 @@ func (w *Warp) connectOnce(ctx context.Context) (*warpTunnel, error) {
 			})
 		}
 		winner, raceErr := collectWarpRaceWinner(ctx, rcancel, ch, len(raceIDs), 3*time.Second)
+		branches.Wait() // cancellation may have returned before workers exited
 		if winner != nil {
-			w.remember(id, winner)
-			return winner, nil
+			// The other branches used the same device identity. Only now,
+			// after they stopped, can we verify the winning session.
+			if err := verifyWarpSession(ctx, winner.probe, winner.refresh); err == nil {
+				return winner, nil
+			} else {
+				winner.Close()
+				raceErr = err
+			}
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -675,8 +699,10 @@ func (w *Warp) connectOnce(ctx context.Context) (*warpTunnel, error) {
 		w.setState("connecting", "подключаюсь к Cloudflare, маскировка: "+m.Title)
 		t, err := w.connectMask(ctx, id, m, cs)
 		if err == nil {
-			w.remember(id, t)
-			return t, nil
+			if err = verifyWarpSession(ctx, t.probe, t.refresh); err == nil {
+				return t, nil
+			}
+			t.Close()
 		}
 		last = err
 		if ctx.Err() != nil {
@@ -693,42 +719,49 @@ func (w *Warp) connectOnce(ctx context.Context) (*warpTunnel, error) {
 
 // run keeps the tunnel while it is wanted.
 func (w *Warp) run(ctx context.Context) {
-	backoff := 3 * time.Second
-	for ctx.Err() == nil {
+	const initialDelay = 3 * time.Second
+	backoff := initialDelay
+	for ctx.Err() == nil && !w.stopped() {
 		if !w.wanted() {
 			w.setState("idle", "")
 			select {
+			case <-w.stop:
+				return
 			case <-ctx.Done():
 				return
 			case <-w.want:
 			}
 			continue
 		}
+		// A pending restart is fulfilled by the attempt we are about to start.
+		select {
+		case <-w.restart:
+		default:
+		}
 		key := w.cfgKey()
-		t, err := w.connectOnce(ctx)
+		w.setState("connecting", "подключаюсь к WARP…")
+		t, err := w.connectCurrent(ctx, key, w.connectOnce)
+		if errors.Is(err, context.Canceled) {
+			backoff = initialDelay
+			continue
+		}
 		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
 			msg := short(err.Error(), 220)
 			w.setState("error", msg)
 			logf("warn", "WARP: %s; повтор через %s", msg, humanDur(backoff))
-			end := time.Now().Add(backoff)
-			for time.Now().Before(end) && ctx.Err() == nil && w.cfgKey() == key && w.wanted() {
-				select {
-				case <-ctx.Done():
-				case <-time.After(time.Second):
-				}
-			}
-			if w.cfgKey() != key {
-				backoff = 3 * time.Second
-			} else {
+			if w.waitRetry(ctx, key, backoff) {
 				backoff = min(backoff*2, 2*time.Minute)
+			} else {
+				backoff = initialDelay
 			}
 			continue
 		}
-		backoff = 3 * time.Second
-		w.up(t)
+		backoff = initialDelay
+		if !w.up(t) {
+			t.Close()
+			return
+		}
+		w.remember(w.id, t)
 		at := time.Now()
 		why := w.watch(ctx, t, key)
 		w.cur.CompareAndSwap(t, nil)
@@ -773,6 +806,25 @@ func (w *Warp) watch(ctx context.Context, t *warpTunnel, key string) string {
 		select {
 		case <-ctx.Done():
 			return ""
+		case <-w.stop:
+			return ""
+		case <-w.restart:
+			if !w.wanted() || w.cfgKey() != key {
+				return ""
+			}
+			// Keep existing TCP sessions if a new UDP flow works, but do
+			// not hand out the tunnel until traffic actually comes back.
+			w.cur.CompareAndSwap(t, nil)
+			w.setState("connecting", "проверяю связь после переподключения…")
+			w.recoveries, w.minLife, w.rotate = 0, 0, 0
+			if !newFlow() || probe() != nil {
+				return "новый UDP-поток не отвечает"
+			}
+			if ctx.Err() != nil || w.cfgKey() != key || !w.up(t) {
+				return ""
+			}
+			lastRx, fails, tried = time.Now(), 0, false
+			continue
 		case <-tk.C:
 		}
 		if w.cfgKey() != key {
@@ -792,7 +844,10 @@ func (w *Warp) watch(ctx context.Context, t *warpTunnel, key string) string {
 		}
 		tx0 = tx
 		if w.rotate > 0 && !tried && now.Sub(flowAt) >= w.rotate {
-			newFlow()
+			if !newFlow() || probe() != nil {
+				return "не удалось подтвердить связь после обновления UDP-потока"
+			}
+			lastRx, fails = time.Now(), 0
 			continue
 		}
 		stale := hs.IsZero() && now.Sub(flowAt) > 15*time.Second || !hs.IsZero() && now.Sub(hs) >= 135*time.Second
@@ -856,44 +911,42 @@ func (w *Warp) recovered(life time.Duration, stale bool) {
 	}
 }
 
-func (w *Warp) up(t *warpTunnel) {
+func (w *Warp) up(t *warpTunnel) bool {
+	w.mu.Lock()
+	if w.stopped() {
+		w.mu.Unlock()
+		return false
+	}
 	w.cur.Store(t)
 	node := t.colo
 	if node == "" {
 		node = "?"
 	}
-	logf("info", "WARP подключён: %s, узел %s, маскировка: %s", t.ep, node, t.mask.Title)
-	w.mu.Lock()
-	w.state, w.since = "connected", time.Now()
-	w.text = fmt.Sprintf("подключён через %s, узел %s, маскировка: %s", t.ep, node, t.mask.Title)
-	if w.ready != nil {
-		close(w.ready)
-	}
-	w.ready = make(chan struct{})
-	if w.stateCh != nil {
-		close(w.stateCh)
-	}
-	w.stateCh = make(chan struct{})
+	w.since = time.Now()
+	w.setStateLocked("connected", fmt.Sprintf("подключён через %s, узел %s, маскировка: %s", t.ep, node, t.mask.Title))
 	w.mu.Unlock()
+	logf("info", "WARP подключён: %s, узел %s, маскировка: %s", t.ep, node, t.mask.Title)
 	if w.app != nil {
 		w.app.tun.refresh()
 		if w.app.cfg != nil && w.app.cfg.tunWanted() && !tunActive.Load() {
 			safeGo("Warp.up.tun", func() { _ = w.app.tun.start(w.app) })
 		}
 	}
+	return true
 }
 
 func (w *Warp) setState(st, text string) {
 	w.mu.Lock()
-	w.state, w.text = st, text
-	if st == "error" {
-		w.errSeq++
-		if w.stateCh != nil {
-			close(w.stateCh)
-		}
-		w.stateCh = make(chan struct{})
-	}
+	w.setStateLocked(st, text)
 	w.mu.Unlock()
+}
+
+func (w *Warp) setStateLocked(st, text string) {
+	w.state, w.text = st, text
+	if w.stateCh != nil {
+		close(w.stateCh)
+	}
+	w.stateCh = make(chan struct{})
 }
 
 // view is what the UI shows.
@@ -931,6 +984,9 @@ func (w *Warp) Close() {
 		return
 	}
 	w.mu.Lock()
+	if !w.stopped() && w.stop != nil {
+		close(w.stop)
+	}
 	if w.ln != nil {
 		_ = w.ln.Close()
 		w.ln = nil
@@ -968,13 +1024,14 @@ func (w *Warp) Reconnect() {
 		return
 	}
 	theWarpScanner.reset()
-	if t := w.cur.Load(); t != nil {
-		if err := t.refresh(); err == nil {
-			logf("info", "WARP: открыт новый UDP-поток по запросу пользователя")
-			return
-		}
-		w.cur.CompareAndSwap(t, nil)
-		t.Close()
+	w.mu.Lock()
+	if w.state == "error" {
+		w.setStateLocked("connecting", "переподключаюсь")
+	}
+	w.mu.Unlock()
+	select {
+	case w.restart <- struct{}{}:
+	default:
 	}
 	w.Want()
 }

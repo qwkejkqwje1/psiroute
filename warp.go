@@ -33,7 +33,7 @@ const (
 	warpAPI          = "https://api.cloudflareclient.com/v0a4005"
 	warpMTU          = 1280             // WARP's own MTU
 	warpIdle         = 10 * time.Minute // unused this long: the tunnel closes
-	warpSearch       = 30 * time.Second // search for a node abroad once a tunnel works
+	warpSearch       = 8 * time.Second  // optional search after a working node; leave time for the final probe
 	warpScanCacheTTL = 25 * time.Minute // TTL for auto-scanned clean Cloudflare IPs
 	warpScanTimeout  = 750 * time.Millisecond
 )
@@ -109,15 +109,18 @@ func saveWarpIdentity(path string, id *warpIdentity) error {
 
 // warpAPIDo calls the registration API through the first client that
 // reaches it.
-func warpAPIDo(clients []*http.Client, method, path, token string, body any) ([]byte, error) {
+func warpAPIDo(ctx context.Context, clients []*http.Client, method, path, token string, body any) ([]byte, error) {
 	var last error
 	for i, c := range clients {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var rd io.Reader
 		if body != nil {
 			b, _ := json.Marshal(body)
 			rd = bytes.NewReader(b)
 		}
-		req, err := http.NewRequest(method, warpAPI+path, rd)
+		req, err := http.NewRequestWithContext(ctx, method, warpAPI+path, rd)
 		if err != nil {
 			return nil, err
 		}
@@ -136,8 +139,11 @@ func warpAPIDo(clients []*http.Client, method, path, token string, body any) ([]
 			}
 			continue
 		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("API Cloudflare: чтение ответа: %w", readErr)
+		}
 		if resp.StatusCode/100 != 2 {
 			return nil, fmt.Errorf("API Cloudflare: %s: %.200s", resp.Status, b)
 		}
@@ -147,7 +153,7 @@ func warpAPIDo(clients []*http.Client, method, path, token string, body any) ([]
 }
 
 // warpRegister creates a free WARP device.
-func warpRegister(clients []*http.Client) (*warpIdentity, error) {
+func warpRegister(ctx context.Context, clients []*http.Client) (*warpIdentity, error) {
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
@@ -157,7 +163,7 @@ func warpRegister(clients []*http.Client) (*warpIdentity, error) {
 		"key":  base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()),
 		"type": "Android", "model": "PC", "locale": "en_US", "warp_enabled": true,
 	}
-	b, err := warpAPIDo(clients, "POST", "/reg", "", body)
+	b, err := warpAPIDo(ctx, clients, "POST", "/reg", "", body)
 	if err != nil {
 		return nil, err
 	}
@@ -177,12 +183,12 @@ func warpRegister(clients []*http.Client) (*warpIdentity, error) {
 }
 
 // warpApplyLicense binds a WARP+ license key to an existing Cloudflare device.
-func warpApplyLicense(clients []*http.Client, id *warpIdentity, license string) error {
+func warpApplyLicense(ctx context.Context, clients []*http.Client, id *warpIdentity, license string) error {
 	license = strings.TrimSpace(license)
 	if id == nil || id.ID == "" || id.Token == "" || license == "" {
 		return errors.New("неполные данные для активации WARP+")
 	}
-	b, err := warpAPIDo(clients, "PUT", "/reg/"+id.ID+"/account", id.Token, map[string]string{"license": license})
+	b, err := warpAPIDo(ctx, clients, "PUT", "/reg/"+id.ID+"/account", id.Token, map[string]string{"license": license})
 	if err != nil {
 		return err
 	}

@@ -517,11 +517,11 @@ func (a *App) recoverNetwork(kind, text string) {
 		obfs.reset()
 		a.psi.invalidatePreflight("") // another network, other DPI: learn the methods again
 		a.countries.StopAll()
-		if t := a.warp.cur.Load(); t != nil {
-			if err := t.refresh(); err != nil {
-				logf("warn", "WARP: не удалось переоткрыть туннель: %v", err)
-			}
-		}
+	}
+	// Let the service own the device. A network change can also arrive
+	// while WARP is registering, connecting or waiting for its next retry.
+	if (kind == "net" || kind == "resume") && a.warp != nil && a.warp.wanted() {
+		a.warp.Reconnect()
 	}
 	if a.psi.running() {
 		a.psi.send("check")
